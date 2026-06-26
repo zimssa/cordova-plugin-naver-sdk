@@ -96,75 +96,91 @@
 
 
 #pragma mark - NaverThirdPartyLoginConnectionDelegate
-// 로그인 성공했을 때
-- (void)oauth20ConnectionDidFinishRequestACTokenWithAuthCode {
-    NSLog(@"oauth20ConnectionDidFinishRequestACTokenWithAuthCode");
+
+// [임의 수정][iOS] jhlee : 소셜 회원가입 간소화 - 로그인 성공 시 프로필(mobile)·약관 동의 함께 반환 > BEGIN
+// /nid/me(mobile) 조회 후 /nid/agreement(마케팅 동의 termCode)를 체이닝하여 phone·marketingAgreements를 결과에 더해 JS로 반환한다.
+// 어느 호출이 실패하든 로그인 자체는 성공으로 처리한다(JS가 휴대폰 인증/약관 팝업 폴백을 타도록).
+- (void)fetchProfileAndAgreementWithAccessToken:(NSString *)accessToken
+                                    userSession:(NSMutableDictionary *)userSession {
+    NSString *authValue = [NSString stringWithFormat:@"Bearer %@", accessToken];
+    NSString *contentType = @"text/json;charset=utf-8";
+
+    // 1) 사용자 프로필 조회 (/nid/me) — mobile 등 포함
+    NSMutableURLRequest *meRequest = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://openapi.naver.com/v1/nid/me"]];
+    [meRequest setValue:authValue forHTTPHeaderField:@"Authorization"];
+    [meRequest setValue:contentType forHTTPHeaderField:@"Content-Type"];
+
+    [[[NSURLSession sharedSession] dataTaskWithRequest:meRequest completionHandler:^(NSData *meData, NSURLResponse *meResponse, NSError *meError) {
+        if (meData != nil) {
+            NSError *meSerializationError;
+            NSDictionary *meJson = [NSJSONSerialization JSONObjectWithData:meData options:NSJSONReadingMutableContainers error:&meSerializationError];
+            NSDictionary *profile = [meJson objectForKey:@"response"];
+            if ([profile isKindOfClass:[NSDictionary class]]) {
+                [userSession addEntriesFromDictionary:profile];
+                // JS 계약 키(phone)에 mobile 값을 함께 매핑 (없으면 빈 문자열)
+                NSString *mobile = [profile objectForKey:@"mobile"];
+                userSession[@"phone"] = (mobile != nil) ? mobile : @"";
+            }
+        }
+
+        // 2) 약관 동의 여부 조회 (/nid/agreement) — agreementInfos[].termCode
+        NSMutableURLRequest *agreementRequest = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://openapi.naver.com/v1/nid/agreement"]];
+        [agreementRequest setValue:authValue forHTTPHeaderField:@"Authorization"];
+        [agreementRequest setValue:contentType forHTTPHeaderField:@"Content-Type"];
+
+        [[[NSURLSession sharedSession] dataTaskWithRequest:agreementRequest completionHandler:^(NSData *agreementData, NSURLResponse *agreementResponse, NSError *agreementError) {
+            NSMutableArray *agreedTags = [NSMutableArray new];
+            if (agreementData != nil) {
+                NSError *agreementSerializationError;
+                NSDictionary *agreementJson = [NSJSONSerialization JSONObjectWithData:agreementData options:NSJSONReadingMutableContainers error:&agreementSerializationError];
+                NSArray *agreementInfos = [agreementJson objectForKey:@"agreementInfos"];
+                if ([agreementInfos isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *info in agreementInfos) {
+                        NSString *termCode = [info objectForKey:@"termCode"];
+                        if (termCode != nil) {
+                            [agreedTags addObject:termCode];
+                        }
+                    }
+                }
+            }
+            userSession[@"marketingAgreements"] = agreedTags;
+
+            CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:userSession];
+            [self.commandDelegate sendPluginResult:pluginResult callbackId:self.loginCallbackId];
+            self.loginCallbackId = nil;
+        }] resume];
+    }] resume];
+}
+
+- (NSMutableDictionary *)buildUserSession {
     NSString *accessToken = [[NaverThirdPartyLoginConnection getSharedInstance] accessToken];
     NSString *refreshToken = [[NaverThirdPartyLoginConnection getSharedInstance] refreshToken];
     NSDate *expiresAt = [[NaverThirdPartyLoginConnection getSharedInstance] accessTokenExpireDate];
     NSString *tokenType = [[NaverThirdPartyLoginConnection getSharedInstance] tokenType];
-    NSMutableDictionary *userSession =  [NSMutableDictionary new];
-    
-    NSDictionary *result = @{
-                             @"accessToken" : accessToken,
-                             @"refreshToken" : refreshToken,
-                             @"expiresAt" : [NSString stringWithFormat:@"%f", [expiresAt timeIntervalSince1970]],
-                             @"tokenType" : tokenType
-                             };
-    [userSession addEntriesFromDictionary: result];
-    
-    NSString *urlString = @"https://openapi.naver.com/v1/nid/me"; // 사용자 프로필 호출 API URL
-    NSMutableURLRequest *urlRequest = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
-    NSString *authValue = [NSString stringWithFormat:@"Bearer %@", accessToken];
-    NSString *contentType = @"text/json;charset=utf-8";
-    [urlRequest setValue:authValue forHTTPHeaderField:@"Authorization"];
-    [urlRequest setValue:contentType forHTTPHeaderField:@"Content-Type"];
-    
-    [[[NSURLSession sharedSession] dataTaskWithRequest:urlRequest completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSError *serializationError;
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&serializationError];
-        
-        [userSession addEntriesFromDictionary: [json objectForKey:@"response"]];
-        CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:userSession];
-        [self.commandDelegate sendPluginResult:pluginResult callbackId:self.loginCallbackId];
-        self.loginCallbackId = nil;
-    }] resume];
+
+    NSMutableDictionary *userSession = [NSMutableDictionary new];
+    [userSession addEntriesFromDictionary:@{
+        @"accessToken" : accessToken,
+        @"refreshToken" : refreshToken,
+        @"expiresAt" : [NSString stringWithFormat:@"%f", [expiresAt timeIntervalSince1970]],
+        @"tokenType" : tokenType
+    }];
+    return userSession;
+}
+
+// 로그인 성공했을 때
+- (void)oauth20ConnectionDidFinishRequestACTokenWithAuthCode {
+    NSLog(@"oauth20ConnectionDidFinishRequestACTokenWithAuthCode");
+    NSString *accessToken = [[NaverThirdPartyLoginConnection getSharedInstance] accessToken];
+    [self fetchProfileAndAgreementWithAccessToken:accessToken userSession:[self buildUserSession]];
 }
 
 - (void)oauth20ConnectionDidFinishRequestACTokenWithRefreshToken {
     NSLog(@"oauth20ConnectionDidFinishRequestACTokenWithRefreshToken");
     NSString *accessToken = [[NaverThirdPartyLoginConnection getSharedInstance] accessToken];
-    NSString *refreshToken = [[NaverThirdPartyLoginConnection getSharedInstance] refreshToken];
-    NSDate *expiresAt = [[NaverThirdPartyLoginConnection getSharedInstance] accessTokenExpireDate];
-    NSString *tokenType = [[NaverThirdPartyLoginConnection getSharedInstance] tokenType];
-
-    NSMutableDictionary *userSession =  [NSMutableDictionary new];
-    
-    NSDictionary *result = @{
-                             @"accessToken" : accessToken,
-                             @"refreshToken" : refreshToken,
-                             @"expiresAt" : [NSString stringWithFormat:@"%f", [expiresAt timeIntervalSince1970]],
-                             @"tokenType" : tokenType
-                             };
-    [userSession addEntriesFromDictionary: result];
-  
-    NSString *urlString = @"https://openapi.naver.com/v1/nid/me"; // 사용자 프로필 호출 API URL
-    NSMutableURLRequest *urlRequest = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
-    NSString *authValue = [NSString stringWithFormat:@"Bearer %@", accessToken];
-    NSString *contentType = @"text/json;charset=utf-8";
-    [urlRequest setValue:authValue forHTTPHeaderField:@"Authorization"];
-    [urlRequest setValue:contentType forHTTPHeaderField:@"Content-Type"];
-    
-    [[[NSURLSession sharedSession] dataTaskWithRequest:urlRequest completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSError *serializationError;
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&serializationError];
-        
-        [userSession addEntriesFromDictionary: [json objectForKey:@"response"]];
-        CDVPluginResult *pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:userSession];
-        [self.commandDelegate sendPluginResult:pluginResult callbackId:self.loginCallbackId];
-        self.loginCallbackId = nil;
-    }] resume];
+    [self fetchProfileAndAgreementWithAccessToken:accessToken userSession:[self buildUserSession]];
 }
+// [임의 수정][iOS] jhlee : 소셜 회원가입 간소화 < END
 
 - (void)oauth20ConnectionDidFinishDeleteToken {
     NSLog(@"oauth20ConnectionDidFinishDeleteToken");

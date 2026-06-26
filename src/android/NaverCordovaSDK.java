@@ -18,6 +18,12 @@ import org.json.JSONObject;
 import com.google.gson.Gson;
 
 import java.util.Iterator;
+// [임의 수정][Android] jhlee : 소셜 회원가입 간소화 - /nid/agreement REST 조회용 import > BEGIN
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+// [임의 수정][Android] jhlee : 소셜 회원가입 간소화 < END
 
 public class NaverCordovaSDK extends CordovaPlugin {
 
@@ -195,7 +201,8 @@ public class NaverCordovaSDK extends CordovaPlugin {
                             userinfo.put("expiresAt", expiresAt);
                             userinfo.put("tokenType", tokenType);
 
-                            JSONObject[] objs = new JSONObject[] { userinfo, (JSONObject) prop.get("response") };
+                            JSONObject profileResponse = (JSONObject) prop.get("response");
+                            JSONObject[] objs = new JSONObject[] { userinfo, profileResponse };
 
                             for (JSONObject obj : objs) {
                                 Iterator it = obj.keys();
@@ -204,7 +211,14 @@ public class NaverCordovaSDK extends CordovaPlugin {
                                     resultObject.put(key, obj.get(key));
                                 }
                             }
-                            mCallbackContext.success(resultObject);
+
+                            // [임의 수정][Android] jhlee : 소셜 회원가입 간소화 - phone/marketingAgreements 추가 > BEGIN
+                            // JS 계약 키(phone)에 프로필 mobile 값을 매핑(없으면 빈 문자열)
+                            resultObject.put("phone", profileResponse.optString("mobile", ""));
+                            // /nid/agreement(약관 동의 termCode)를 백그라운드에서 조회한 뒤 결과에 더해 콜백을 보낸다.
+                            // 조회 실패 시 빈 배열로 진행(로그인 자체는 성공 처리 → JS 폴백).
+                            fetchAgreementTagsAndComplete(accessToken, resultObject, mCallbackContext);
+                            // [임의 수정][Android] jhlee : 소셜 회원가입 간소화 < END
                         }catch (Exception e){
                             e.printStackTrace();
                             mCallbackContext.error(e.getMessage());
@@ -226,4 +240,67 @@ public class NaverCordovaSDK extends CordovaPlugin {
             }
         }
     }
+
+    // [임의 수정][Android] jhlee : 소셜 회원가입 간소화 - /nid/agreement 동의 termCode 조회 후 콜백 완료 > BEGIN
+    // 네트워크 호출이므로 Cordova 스레드풀에서 실행한다. 실패하면 marketingAgreements를 빈 배열로 두고 그대로 성공 콜백을 보낸다.
+    private void fetchAgreementTagsAndComplete(final String accessToken,
+                                               final JSONObject resultObject,
+                                               final CallbackContext callbackContext) {
+        cordova.getThreadPool().execute(new Runnable() {
+            @Override
+            public void run() {
+                JSONArray agreedTags = new JSONArray();
+                HttpURLConnection conn = null;
+
+                try {
+                    URL url = new URL("https://openapi.naver.com/v1/nid/agreement");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(5000);
+
+                    if (conn.getResponseCode() == 200) {
+                        BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            sb.append(line);
+                        }
+                        reader.close();
+
+                        JSONObject json = new JSONObject(sb.toString());
+                        JSONArray agreementInfos = json.optJSONArray("agreementInfos");
+                        if (agreementInfos != null) {
+                            for (int i = 0; i < agreementInfos.length(); i++) {
+                                JSONObject info = agreementInfos.optJSONObject(i);
+                                if (info != null) {
+                                    String termCode = info.optString("termCode", "");
+                                    if (!termCode.isEmpty()) {
+                                        agreedTags.put(termCode);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.e(LOG_TAG, "fetch agreement fail", e);
+                } finally {
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
+                }
+
+                try {
+                    resultObject.put("marketingAgreements", agreedTags);
+                } catch (JSONException e) {
+                    Log.e(LOG_TAG, "put marketingAgreements fail", e);
+                }
+
+                callbackContext.success(resultObject);
+            }
+        });
+    }
+    // [임의 수정][Android] jhlee : 소셜 회원가입 간소화 < END
 }
